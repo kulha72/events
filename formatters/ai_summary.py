@@ -84,7 +84,13 @@ def generate_summary(
     context = _build_context(today, today_events, yesterday_results, upcoming, tz)
 
     try:
-        client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+        # google-genai 3.x switched its default Gemini API version to v1, which
+        # rejects system_instruction ("Developer instruction is not enabled for
+        # api version v1"). Pin v1beta, which accepts it.
+        client = genai.Client(
+            api_key=os.environ["GOOGLE_API_KEY"],
+            http_options=types.HttpOptions(api_version="v1beta"),
+        )
         response = client.models.generate_content(
             model=model,
             contents=context,

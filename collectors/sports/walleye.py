@@ -180,6 +180,18 @@ def parse_results(html: str, team_cfg: dict) -> list[Event]:
     return events
 
 
+def _runner_blocked(exc: Exception) -> bool:
+    """The site's 405 "Not Allowed" wall.
+
+    Since the collector was added, toledowalleye.com has answered every request
+    from GitHub's runners with nginx's 405 page, while answering the same
+    requests from other networks with 200. That is a network block, not a fault
+    in this code, so it is reported as one rather than as a daily failure.
+    """
+    resp = getattr(exc, "response", None)
+    return resp is not None and resp.status_code == 405
+
+
 class WalleyeCollector(BaseCollector):
     """Upcoming Walleye games plus yesterday's score."""
 
@@ -206,6 +218,7 @@ class WalleyeCollector(BaseCollector):
         cutoff = today + timedelta(days=lookahead_days)
         events: list[Event] = []
         fetched = 0
+        blocked = False
 
         try:
             resp = _session.get(ICS_URL, timeout=20)
@@ -219,7 +232,10 @@ class WalleyeCollector(BaseCollector):
                 if today <= e.start.astimezone(LOCAL_TZ).date() <= cutoff
             ]
         except Exception as e:
-            errors.record("toledo_walleye", f"schedule feed fetch failed: {e}")
+            if _runner_blocked(e):
+                blocked = True
+            else:
+                errors.record("toledo_walleye", f"schedule feed fetch failed: {e}")
 
         try:
             resp = _session.get(SITE + "/", timeout=20)
@@ -232,7 +248,17 @@ class WalleyeCollector(BaseCollector):
                 if e.start.astimezone(LOCAL_TZ).date() == yesterday
             ]
         except Exception as e:
-            errors.record("toledo_walleye", f"results page fetch failed: {e}")
+            if _runner_blocked(e):
+                blocked = True
+            else:
+                errors.record("toledo_walleye", f"results page fetch failed: {e}")
+
+        if blocked:
+            errors.note_blocked(
+                "toledo_walleye",
+                "toledowalleye.com answers this network with 405 Not Allowed "
+                "(it serves the same URLs to other networks, so it is an IP block)",
+            )
 
         for event in events:
             _apply_priority(event, self.config)

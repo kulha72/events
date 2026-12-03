@@ -169,6 +169,33 @@ def test_walleye_results_grid():
     check("no puck-drop time is invented", away.all_day is True)
 
 
+def test_walleye_405_is_a_block_not_a_failure():
+    import errors
+    import requests
+
+    class _Blocked:
+        def get(self, url, timeout=None):
+            resp = requests.Response()
+            resp.status_code = 405
+            resp.reason = "Not Allowed"
+            resp.url = url
+            return resp
+
+    original = walleye._session
+    walleye._session = _Blocked()
+    try:
+        errors.clear()
+        events = walleye.WalleyeCollector({"sports": {"teams": [WALLEYE]}}).collect(date(2026, 12, 3))
+        health = errors.summary()
+    finally:
+        walleye._session = original
+        errors.clear()
+    check("no events", events == [])
+    check("no failures", health["failures"] == [], str(health["failures"]))
+    check("listed as blocked",
+          any(b["source"] == "toledo_walleye" for b in health.get("blocked", [])), str(health))
+
+
 def main() -> int:
     for t in (
         test_sidearm_played_away_game,
@@ -177,6 +204,7 @@ def main() -> int:
         test_sidearm_window_spans_months,
         test_walleye_feed,
         test_walleye_results_grid,
+        test_walleye_405_is_a_block_not_a_failure,
     ):
         print(t.__name__)
         t()

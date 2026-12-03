@@ -93,6 +93,26 @@ def _fetch_json(url: str, params: dict | None = None) -> dict:
     return resp.json()
 
 
+def _fetch_scoreboard_window(league: str, start: date, end: date) -> list[dict]:
+    """Every scoreboard event for `league` in the calendar months spanning start..end.
+
+    ESPN stopped accepting date ranges (?dates=YYYYMMDD-YYYYMMDD) around
+    2026-09: every range, on every sport, answers 400 "Failed to get events
+    endpoint." Single days and whole months (?dates=YYYYMM) still work, so ask
+    for each month the window touches — one or two requests — and leave the
+    day-level filtering to the caller.
+    """
+    url = _scoreboard_url(league)
+    events: dict[str, dict] = {}
+    month = date(start.year, start.month, 1)
+    while month <= end:
+        data = _fetch_json(url, params={"dates": month.strftime("%Y%m"), "limit": 1000})
+        for ev in data.get("events", []):
+            events.setdefault(str(ev.get("id")), ev)
+        month = date(month.year + month.month // 12, month.month % 12 + 1, 1)
+    return list(events.values())
+
+
 def _parse_competition(comp: dict, our_team_id: str, league: str, team_name: str) -> dict | None:
     """
     Extract display data from a single competition dict.
@@ -135,8 +155,13 @@ def _parse_competition(comp: dict, our_team_id: str, league: str, team_name: str
         opp_score_raw = opp_comp.get("score", "0")
         our_score = our_score_raw.get("displayValue", "0") if isinstance(our_score_raw, dict) else our_score_raw
         opp_score = opp_score_raw.get("displayValue", "0") if isinstance(opp_score_raw, dict) else opp_score_raw
-        winner = our_comp.get("winner", False)
-        outcome = "W" if winner else "L"
+        if our_comp.get("winner"):
+            outcome = "W"
+        elif opp_comp.get("winner"):
+            outcome = "L"
+        else:
+            # Neither side won: a soccer draw, or an NFL tie.
+            outcome = "D" if LEAGUE_MAP.get(league, ("",))[0] == "soccer" else "T"
         result = f"{outcome} {our_score}–{opp_score}"
 
     notes = comp.get("notes", [])
@@ -352,16 +377,13 @@ class ESPNCollector(BaseCollector):
             tourney_name = tourney_cfg["name"]
             emoji = SPORT_EMOJI.get(league, "")
 
-            date_from = yesterday.strftime("%Y%m%d")
-            date_to = cutoff.strftime("%Y%m%d")
-            url = _scoreboard_url(league)
             try:
-                data = _fetch_json(url, params={"dates": f"{date_from}-{date_to}"})
+                raw_events = _fetch_scoreboard_window(league, yesterday, cutoff)
             except Exception as e:
                 errors.record("espn", f"{tourney_name} scoreboard fetch failed: {e}")
                 continue
 
-            for raw in data.get("events", []):
+            for raw in raw_events:
                 event_id = raw.get("id", "")
                 parsed = _parse_playoff_game(raw, league)
                 if not parsed:
@@ -519,17 +541,13 @@ class ESPNCollector(BaseCollector):
 
                 if is_soccer:
                     # Soccer team schedules only return played games; use the
-                    # scoreboard endpoint with a date range to get upcoming fixtures.
-                    date_from = (yesterday).strftime("%Y%m%d")
-                    date_to = cutoff.strftime("%Y%m%d")
-                    sb_url = _scoreboard_url(league)
+                    # league scoreboard for the window to get upcoming fixtures.
                     try:
-                        data = _fetch_json(sb_url, params={"dates": f"{date_from}-{date_to}"})
+                        all_sb_events = _fetch_scoreboard_window(league, yesterday, cutoff)
                     except Exception as e:
                         errors.record("espn", f"{team_name} ({league}) scoreboard fetch failed: {e}")
                         continue
                     # Filter to only events involving this team
-                    all_sb_events = data.get("events", [])
                     raw_events = [
                         ev for ev in all_sb_events
                         if any(
