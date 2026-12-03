@@ -306,6 +306,40 @@ def test_startgg_reads_past_the_first_page_and_surfaces_graphql_errors():
         errors.clear()
 
 
+def test_standings_sort_by_seed_and_group_by_conference():
+    print("\n[test_standings_sort_by_seed_and_group_by_conference]")
+    from collectors.sports import standings
+
+    def entry(team, seed, wins):
+        return {"team": {"displayName": team}, "stats": [
+            {"name": "playoffSeed", "displayValue": seed},
+            {"name": "wins", "displayValue": wins}]}
+
+    # As ESPN sends the NBA: worst team first.
+    tree = {"children": [{"name": "Eastern Conference", "standings": {"entries": [
+        entry("Milwaukee Bucks", "15", "5"),
+        entry("Detroit Pistons", "2", "14"),
+        entry("Philadelphia 76ers", "1", "18"),
+    ]}}]}
+    asked = {}
+
+    def fake_fetch(url, params=None):
+        asked.update(params or {})
+        return tree
+
+    original = standings._fetch_json
+    standings._fetch_json = fake_fetch
+    try:
+        groups = standings._collect_league_standings("nba", group_by="conference")
+    finally:
+        standings._fetch_json = original
+    check("conference tables ask ESPN for level 2", asked.get("level") == 2, str(asked))
+    check("rows sorted by playoff seed",
+          [r["team"] for r in groups[0]["rows"]]
+          == ["Philadelphia 76ers", "Detroit Pistons", "Milwaukee Bucks"],
+          str([r["team"] for r in groups[0]["rows"]]))
+
+
 if __name__ == "__main__":
     print("Running source-health tests...")
     test_conference_league_slug()
@@ -319,6 +353,7 @@ if __name__ == "__main__":
     test_failure_supersedes_status()
     test_secrets_are_redacted_in_status_reasons()
     test_startgg_reads_past_the_first_page_and_surfaces_graphql_errors()
+    test_standings_sort_by_seed_and_group_by_conference()
 
     print()
     if _failures:

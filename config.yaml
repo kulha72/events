@@ -27,6 +27,8 @@ sports:
     - league: "mlb"
     - league: "nhl"
     - league: "nfl"
+    - league: "nba"
+      group_by: "conference"  # East/West tables, which decide playoff seeding
     - league: "cfb"
       conference_group: 5   # Big Ten (ESPN conference id)
     - league: "epl"
