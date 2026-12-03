@@ -169,6 +169,101 @@ def test_walleye_results_grid():
     check("no puck-drop time is invented", away.all_day is True)
 
 
+HOCKEYTECH_GAMES = [
+    # Trimmed from the live ECHL feed (season 78, team 21).
+    {"game_id": "25759", "GameDateISO8601": "2026-12-02T10:35:00-05:00",
+     "home_team": "21", "visiting_team": "60", "home_team_name": "Toledo Walleye",
+     "visiting_team_name": "Fort Wayne Komets", "home_goal_count": "6",
+     "visiting_goal_count": "3", "final": "1", "overtime": "0", "shootout": "0",
+     "venue_name": "Huntington Center"},
+    {"game_id": "25791", "GameDateISO8601": "2026-12-06T16:00:00-05:00",
+     "home_team": "65", "visiting_team": "21", "home_team_name": "Indy Fuel",
+     "visiting_team_name": "Toledo Walleye", "home_goal_count": "0",
+     "visiting_goal_count": "0", "final": "0", "overtime": "0", "shootout": "0",
+     "venue_name": "Fishers Event Center"},
+    {"game_id": "25800", "GameDateISO8601": "2026-12-09T19:00:00-05:00",
+     "home_team": "65", "visiting_team": "21", "home_team_name": "Indy Fuel",
+     "visiting_team_name": "Toledo Walleye", "home_goal_count": "3",
+     "visiting_goal_count": "2", "final": "1", "overtime": "1", "shootout": "0",
+     "venue_name": "Fishers Event Center"},
+    {"game_id": "1", "GameDateISO8601": "2026-12-06T19:00:00-05:00",
+     "home_team": "65", "visiting_team": "60", "final": "0"},
+]
+
+
+def test_walleye_hockeytech_feed():
+    games = walleye.parse_hockeytech(HOCKEYTECH_GAMES, WALLEYE)
+    check("other teams' games are skipped", len(games) == 3, str(len(games)))
+    home, away, otl = games
+    check("home game reads 'vs'", home.title == "🏒 Walleye vs Fort Wayne Komets", home.title)
+    check("home win scored ours first", home.result == "W 6–3", str(home.result))
+    check("puck drop keeps its time",
+          local(home).strftime("%Y-%m-%d %H:%M") == "2026-12-02 10:35")
+    check("away game reads '@' with its venue",
+          away.title == "🏒 Walleye @ Indy Fuel" and away.location == "Fishers Event Center",
+          f"{away.title} / {away.location}")
+    check("unplayed game has no result", away.result is None, str(away.result))
+    check("away overtime loss", otl.result == "OTL 2–3", str(otl.result))
+
+
+def test_walleye_falls_back_to_the_club_site_when_hockeytech_fails():
+    import errors
+
+    class _Session:
+        def get(self, url, timeout=None, **kwargs):
+            if "hockeytech" in url:
+                raise ConnectionError("feed down")
+
+            class Response:
+                text = ICS if url.endswith(".ics") else GRID
+
+                def raise_for_status(self):
+                    return None
+            return Response()
+
+    original = walleye._session
+    walleye._session = _Session()
+    try:
+        errors.clear()
+        events = walleye.WalleyeCollector({"sports": {"teams": [WALLEYE]}}).collect(date(2026, 11, 15))
+        health = errors.summary()
+    finally:
+        walleye._session = original
+        errors.clear()
+    check("club site still supplies the game", any("Indy Fuel" in e.title for e in events),
+          str([e.title for e in events]))
+    check("flagged as degraded", [d["source"] for d in health["degraded"]] == ["toledo_walleye"],
+          str(health["degraded"]))
+    check("not a failure", health["failures"] == [], str(health["failures"]))
+
+
+def test_walleye_405_is_a_block_not_a_failure():
+    import errors
+    import requests
+
+    class _Blocked:
+        def get(self, url, timeout=None, **kwargs):
+            resp = requests.Response()
+            resp.status_code = 405
+            resp.reason = "Not Allowed"
+            resp.url = url
+            return resp
+
+    original = walleye._session
+    walleye._session = _Blocked()
+    try:
+        errors.clear()
+        events = walleye.WalleyeCollector({"sports": {"teams": [WALLEYE]}}).collect(date(2026, 12, 3))
+        health = errors.summary()
+    finally:
+        walleye._session = original
+        errors.clear()
+    check("no events", events == [])
+    check("no failures", health["failures"] == [], str(health["failures"]))
+    check("listed as blocked",
+          any(b["source"] == "toledo_walleye" for b in health.get("blocked", [])), str(health))
+
+
 def main() -> int:
     for t in (
         test_sidearm_played_away_game,
@@ -177,6 +272,9 @@ def main() -> int:
         test_sidearm_window_spans_months,
         test_walleye_feed,
         test_walleye_results_grid,
+        test_walleye_hockeytech_feed,
+        test_walleye_falls_back_to_the_club_site_when_hockeytech_fails,
+        test_walleye_405_is_a_block_not_a_failure,
     ):
         print(t.__name__)
         t()

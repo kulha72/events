@@ -28,6 +28,8 @@ Leagues are configured under sports.standings in config.yaml, e.g.:
         - league: "mlb"
         - league: "cfb"
           conference_group: 5   # ESPN conference id (5 = Big Ten)
+        - league: "nba"
+          group_by: "conference"  # default "division"
 """
 
 import requests
@@ -196,6 +198,13 @@ def _walk_groups(node: dict, out: list[dict], columns: list[tuple[str, list[str]
     if not entries:
         return
 
+    # ESPN does not order every table: NBA and MLB arrive in ascending
+    # win order (the AL East listed 98-win Tampa Bay last). The playoff seed
+    # is the league's own ranking, so sort by it wherever every team has one.
+    seeds = [_stat_lookup(e.get("stats") or []).get("playoffseed") for e in entries]
+    if all(s and s.isdigit() for s in seeds):
+        entries = [e for _, e in sorted(zip((int(s) for s in seeds), entries), key=lambda p: p[0])]
+
     out.append({
         "name": node.get("name") or node.get("abbreviation") or "",
         "columns": [header for header, _ in columns],
@@ -203,10 +212,16 @@ def _walk_groups(node: dict, out: list[dict], columns: list[tuple[str, list[str]
     })
 
 
-def _collect_league_standings(league: str, conference_group: int | None = None) -> list[dict]:
+# ESPN's standings tree: level 2 stops at conferences, level 3 at divisions.
+GROUP_LEVELS = {"conference": 2, "division": 3}
+
+
+def _collect_league_standings(
+    league: str, conference_group: int | None = None, group_by: str = "division"
+) -> list[dict]:
     sport, lg = STANDINGS_LEAGUE_MAP[league]
     url = f"{ESPN_STANDINGS_BASE}/{sport}/{lg}/standings"
-    params: dict = {"level": 3}
+    params: dict = {"level": GROUP_LEVELS.get(group_by, 3)}
     if conference_group is not None:
         params["group"] = conference_group
 
@@ -279,7 +294,9 @@ def collect_standings(config: dict) -> list[dict]:
                 errors.record("standings", f"CFB rankings fetch failed: {e}")
 
         try:
-            groups.extend(_collect_league_standings(league, cfg.get("conference_group")))
+            groups.extend(_collect_league_standings(
+                league, cfg.get("conference_group"), cfg.get("group_by", "division")
+            ))
         except Exception as e:
             errors.record("standings", f"{league} standings fetch failed: {e}")
 

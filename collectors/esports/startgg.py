@@ -34,9 +34,14 @@ GAME_IDS = {
 MAJOR_MIN_ATTENDEES = 300
 SUPERMAJOR_MIN_ATTENDEES = 750
 
+# start.gg caps a query at 1000 objects, so keep pages modest.
+PER_PAGE = 100
+MAX_PAGES = 20
+
 QUERY = """
-query UpcomingTournaments($videogameIds: [ID], $afterDate: Timestamp!, $beforeDate: Timestamp!, $perPage: Int!) {
+query UpcomingTournaments($videogameIds: [ID], $afterDate: Timestamp!, $beforeDate: Timestamp!, $perPage: Int!, $page: Int!) {
   tournaments(query: {
+    page: $page
     filter: {
       videogameIds: $videogameIds
       afterDate: $afterDate
@@ -45,6 +50,7 @@ query UpcomingTournaments($videogameIds: [ID], $afterDate: Timestamp!, $beforeDa
     perPage: $perPage
     sortBy: "startAt asc"
   }) {
+    pageInfo { totalPages }
     nodes {
       id
       name
@@ -117,18 +123,38 @@ class StartGGCollector(BaseCollector):
         after_ts = int(datetime(today.year, today.month, today.day, tzinfo=timezone.utc).timestamp())
         before_ts = int(datetime(cutoff.year, cutoff.month, cutoff.day, 23, 59, 59, tzinfo=timezone.utc).timestamp())
 
-        try:
-            result = _run_query(self.api_key, {
-                "videogameIds": game_ids,
-                "afterDate": after_ts,
-                "beforeDate": before_ts,
-                "perPage": 30,
-            })
-        except Exception as e:
-            errors.record("startgg", f"query failed: {e}")
-            return []
-
-        nodes = result.get("data", {}).get("tournaments", {}).get("nodes", []) or []
+        # A week of Melee + Ultimate is hundreds of tournaments, nearly all of
+        # them locals, sorted by start time. Reading only the first page (30)
+        # meant the window never got past the first day's locals, so majors
+        # later in the week were never seen. Read every page.
+        nodes: list[dict] = []
+        page, total_pages = 1, 1
+        while page <= min(total_pages, MAX_PAGES):
+            try:
+                result = _run_query(self.api_key, {
+                    "videogameIds": game_ids,
+                    "afterDate": after_ts,
+                    "beforeDate": before_ts,
+                    "perPage": PER_PAGE,
+                    "page": page,
+                })
+            except Exception as e:
+                errors.record("startgg", f"query failed: {e}")
+                return []
+            # GraphQL reports errors (bad token, query too complex) with HTTP 200.
+            if result.get("errors"):
+                msg = result["errors"][0].get("message", "unknown error")
+                errors.record("startgg", f"query returned an error: {msg}")
+                return []
+            tournaments = (result.get("data") or {}).get("tournaments") or {}
+            nodes += tournaments.get("nodes") or []
+            total_pages = (tournaments.get("pageInfo") or {}).get("totalPages") or 1
+            page += 1
+        if total_pages > MAX_PAGES:
+            errors.note_suspect(
+                "startgg",
+                f"{total_pages} pages of tournaments in the window; read only {MAX_PAGES}",
+            )
         events: list[Event] = []
 
         for node in nodes:

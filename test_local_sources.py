@@ -657,17 +657,21 @@ HERALD_MONTH = """
 class _FakeHeraldSession:
     """Serves the same month page for every month, as the Herald really does."""
 
-    def __init__(self, pages):
+    def __init__(self, pages, redirect_to=None):
         self.pages = pages
+        self.redirect_to = redirect_to
         self.headers = {}
         self.asked: list[str] = []
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, allow_redirects=True):
         self.asked.append(url)
         body = self.pages(url) if callable(self.pages) else self.pages
+        location = self.redirect_to
 
         class Response:
             text = body
+            status_code = 301 if location else 200
+            headers = {"Location": location} if location else {}
 
             def raise_for_status(self):
                 return None
@@ -675,9 +679,9 @@ class _FakeHeraldSession:
         return Response()
 
 
-def _with_herald_session(pages):
+def _with_herald_session(pages, redirect_to=None):
     original = tecumseh._session
-    tecumseh._session = _FakeHeraldSession(pages)
+    tecumseh._session = _FakeHeraldSession(pages, redirect_to)
     try:
         errors.clear()
         return tecumseh._scrape_herald(months_ahead=2), errors.summary()
@@ -718,6 +722,28 @@ def test_a_herald_calendar_that_differs_by_month_is_still_suspect():
     check("reported as suspect", [s["source"] for s in health["suspect"]] == ["tecumseh"],
           str(health["suspect"]))
     check("not reported as idle", health["idle"] == [], str(health["idle"]))
+
+
+def test_a_herald_that_moved_off_site_reads_as_idle_without_scraping():
+    print("\n[test_a_herald_that_moved_off_site_reads_as_idle_without_scraping]")
+    # tecumsehherald.com now 301s to mylenaweenews.com, whose old calendar paths
+    # answer 429 and whose new calendar holds no events. One request, no errors.
+    target = "https://www.mylenaweenews.com/calendar-node-field-date/month/2026-12"
+    original = tecumseh._session
+    fake = _FakeHeraldSession(HERALD_MONTH, redirect_to=target)
+    tecumseh._session = fake
+    try:
+        errors.clear()
+        events, health = tecumseh._scrape_herald(months_ahead=3), errors.summary()
+    finally:
+        tecumseh._session = original
+        errors.clear()
+    check("no events", events == [])
+    check("asked once", len(fake.asked) == 1, str(fake.asked))
+    check("no failures", health["failures"] == [], str(health["failures"]))
+    check("reported as idle, naming the new host",
+          health["idle"] and "mylenaweenews.com" in health["idle"][0]["reason"],
+          str(health["idle"]))
 
 
 # ── Ann Arbor: start times from the event's own page ─────────────────────────

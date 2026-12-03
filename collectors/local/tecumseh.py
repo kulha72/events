@@ -8,6 +8,7 @@ import re
 import sys
 import uuid
 from datetime import date, datetime, timedelta
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -340,12 +341,46 @@ def _scrape_downtown_fallback(soup) -> list[dict]:
     } for e in events]
 
 
+def _herald_moved_to(cal_url: str) -> str | None:
+    """The host the Herald's calendar now redirects to, if it left the site.
+
+    In November 2026 tecumsehherald.com became a redirect to mylenaweenews.com,
+    a TownNews site that answers the old Drupal calendar paths with 429 on the
+    very first request. Its own calendar (/local-events/) is an Evvnt widget
+    with the placeholder publisher_id "12345" and no events behind it, so there
+    is nothing there to read. Checked without following the redirect so that,
+    should the old site come back, the scrape simply resumes.
+    """
+    resp = _session.get(cal_url, timeout=15, allow_redirects=False)
+    if resp.status_code not in (301, 302, 303, 307, 308):
+        return None
+    target = urlparse(urljoin(cal_url, resp.headers.get("Location", ""))).hostname or ""
+    home = urlparse(HERALD_BASE).hostname or ""
+    if target.removeprefix("www.") == home.removeprefix("www."):
+        return None
+    return target
+
+
 def _scrape_herald(months_ahead: int = 3) -> list[dict]:
     events = []
     seen_paths: set[str] = set()
     per_month: list[set[str]] = []
     today = date.today()
     months_failed = 0
+
+    first_url = f"{HERALD_BASE}{HERALD_CALENDAR_PATH}/{today.strftime('%Y-%m')}"
+    try:
+        moved_to = _herald_moved_to(first_url)
+    except Exception as e:
+        errors.record("tecumseh", f"herald calendar {today:%Y-%m} fetch failed: {e}")
+        return events
+    if moved_to:
+        errors.note_idle(
+            "tecumseh",
+            f"the Tecumseh Herald's calendar now redirects to {moved_to}, which "
+            f"publishes no event listings to read",
+        )
+        return events
 
     for i in range(months_ahead + 1):
         month_date = today + relativedelta(months=i)

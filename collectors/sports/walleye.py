@@ -12,11 +12,18 @@ Upcoming games come from the feed, yesterday's score from the grid. The grid
 only shows the current month, so on the 1st there is no score for the game
 played the night before.
 
+toledowalleye.com answers GitHub's runners with 405, though, so the club site
+is now the fallback. The primary source is HockeyTech, which runs the ECHL's
+stats: one schedule feed per season holding every game with its puck-drop
+time, venue and, once played, the final score. The key is the public one the
+league's own pages use.
+
 Config (under sports.teams):
 
     - name: "Walleye"
       league: "ECHL"
       source: "toledo_walleye"
+      hockeytech_team_id: 21    # optional; Toledo's id in the ECHL feed
 """
 
 import re
@@ -41,6 +48,11 @@ EMOJI = "🏒"
 # "W 4 - 2", "L 1 - 3", "OTL 2 - 3", "SOW 3 - 2"
 _RESULT_RE = re.compile(r"\b((?:OT|SO)?[WL])\s+(\d+)\s*-\s*(\d+)\b")
 _ICS_DT_RE = re.compile(r"(\d{8})T(\d{6})(Z?)")
+
+HOCKEYTECH_URL = "https://lscluster.hockeytech.com/feed/index.php"
+HOCKEYTECH_KEY = "2c2b89ea7345cae8"
+HOCKEYTECH_CLIENT = "echl"
+TOLEDO_TEAM_ID = 21
 
 _session = requests.Session()
 
@@ -180,6 +192,89 @@ def parse_results(html: str, team_cfg: dict) -> list[Event]:
     return events
 
 
+def _hockeytech(view: str, **params) -> dict:
+    resp = _session.get(HOCKEYTECH_URL, params={
+        "feed": "modulekit", "view": view, "key": HOCKEYTECH_KEY,
+        "client_code": HOCKEYTECH_CLIENT, "fmt": "json", **params,
+    }, timeout=20)
+    resp.raise_for_status()
+    return resp.json()["SiteKit"]
+
+
+def _hockeytech_result(game: dict, ours_home: bool) -> str | None:
+    if game.get("final") != "1":
+        return None
+    home, away = int(game.get("home_goal_count") or 0), int(game.get("visiting_goal_count") or 0)
+    ours, theirs = (home, away) if ours_home else (away, home)
+    extra = "SO" if game.get("shootout") == "1" else "OT" if game.get("overtime") == "1" else ""
+    return f"{extra}{'W' if ours > theirs else 'L'} {ours}–{theirs}"
+
+
+def parse_hockeytech(games: list[dict], team_cfg: dict) -> list[Event]:
+    """Every game of ours in a HockeyTech schedule feed, as Events."""
+    team_name = team_cfg["name"]
+    league = team_cfg.get("league", "ECHL")
+    team_id = str(team_cfg.get("hockeytech_team_id", TOLEDO_TEAM_ID))
+    events = []
+    for g in games:
+        ours_home = str(g.get("home_team")) == team_id
+        if not ours_home and str(g.get("visiting_team")) != team_id:
+            continue
+        try:
+            start = datetime.fromisoformat(g["GameDateISO8601"])
+        except (KeyError, ValueError):
+            continue
+        all_day = g.get("time_tbd") == "1"
+        if all_day:
+            start = datetime(start.year, start.month, start.day, tzinfo=LOCAL_TZ)
+        opponent = g.get("visiting_team_name") if ours_home else g.get("home_team_name")
+        events.append(Event(
+            id=f"toledo_walleye:hockeytech:{g.get('game_id')}",
+            title=f"{EMOJI} {team_name} {'vs' if ours_home else '@'} {opponent or 'Opponent'}",
+            category=EventCategory.SPORTS,
+            start=start.astimezone(timezone.utc),
+            location=g.get("venue_name") or None,
+            source="toledo_walleye",
+            url=f"{SITE}/#schedule",
+            subtitle=league,
+            result=_hockeytech_result(g, ours_home),
+            all_day=all_day,
+            tags=["echl", "walleye", "hockey", "sports"],
+        ))
+    return events
+
+
+def _collect_hockeytech(team_cfg: dict, start: date, end: date) -> list[Event]:
+    """Our games between start and end from every ECHL season overlapping them.
+
+    Raises if the feed cannot be read, so the caller can fall back.
+    """
+    seasons = _hockeytech("seasons").get("Seasons") or []
+    wanted = [
+        s["season_id"] for s in seasons
+        if s.get("start_date") and s.get("end_date")
+        and s["start_date"] <= end.isoformat() and s["end_date"] >= start.isoformat()
+    ]
+    team_id = team_cfg.get("hockeytech_team_id", TOLEDO_TEAM_ID)
+    events = []
+    for season_id in wanted:
+        games = _hockeytech("schedule", team_id=team_id, season_id=season_id).get("Schedule") or []
+        events += parse_hockeytech(games, team_cfg)
+    return [e for e in events if start <= e.start.astimezone(LOCAL_TZ).date() <= end]
+
+
+def _runner_blocked(exc: Exception) -> bool:
+    """The site's 405 "Not Allowed" wall.
+
+    Since the collector was added, toledowalleye.com has answered every request
+    from GitHub's runners with nginx's 405 page, while answering the same
+    requests from other networks with 200. That is a network block, not a fault
+    in this code, so it is reported as one rather than as a daily failure.
+    """
+    resp = getattr(exc, "response", None)
+    return resp is not None and resp.status_code == 405
+
+
 class WalleyeCollector(BaseCollector):
     """Upcoming Walleye games plus yesterday's score."""
 
@@ -204,8 +299,27 @@ class WalleyeCollector(BaseCollector):
 
         yesterday = today - timedelta(days=1)
         cutoff = today + timedelta(days=lookahead_days)
+
+        try:
+            events = [
+                e for e in _collect_hockeytech(self.team, yesterday, cutoff)
+                # Yesterday only matters for its score.
+                if e.result or e.start.astimezone(LOCAL_TZ).date() >= today
+            ]
+        except Exception as e:
+            print(f"  [toledo_walleye] HockeyTech feed failed ({e}); trying the club site")
+        else:
+            errors.note_strategy("toledo_walleye", "ECHL HockeyTech feed")
+            for event in events:
+                _apply_priority(event, self.config)
+            if not events:
+                errors.note_idle("toledo_walleye", "ECHL feed read; no games in the window")
+            return events
+
+        errors.note_strategy("toledo_walleye", "club site (HockeyTech failed)", degraded=True)
         events: list[Event] = []
         fetched = 0
+        blocked = False
 
         try:
             resp = _session.get(ICS_URL, timeout=20)
@@ -219,7 +333,10 @@ class WalleyeCollector(BaseCollector):
                 if today <= e.start.astimezone(LOCAL_TZ).date() <= cutoff
             ]
         except Exception as e:
-            errors.record("toledo_walleye", f"schedule feed fetch failed: {e}")
+            if _runner_blocked(e):
+                blocked = True
+            else:
+                errors.record("toledo_walleye", f"schedule feed fetch failed: {e}")
 
         try:
             resp = _session.get(SITE + "/", timeout=20)
@@ -232,7 +349,17 @@ class WalleyeCollector(BaseCollector):
                 if e.start.astimezone(LOCAL_TZ).date() == yesterday
             ]
         except Exception as e:
-            errors.record("toledo_walleye", f"results page fetch failed: {e}")
+            if _runner_blocked(e):
+                blocked = True
+            else:
+                errors.record("toledo_walleye", f"results page fetch failed: {e}")
+
+        if blocked:
+            errors.note_blocked(
+                "toledo_walleye",
+                "toledowalleye.com answers this network with 405 Not Allowed "
+                "(it serves the same URLs to other networks, so it is an IP block)",
+            )
 
         for event in events:
             _apply_priority(event, self.config)
