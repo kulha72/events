@@ -29,3 +29,7 @@ jobs:
 
       - name: Probe ESPN (reverse order)
         run: python scripts/espn_probe.py reverse
+
+      # Soccer date ranges, Walleye and Lenawee News — see the script's docstring.
+      - name: Probe failing feeds
+        run: python scripts/feed_probe.py
